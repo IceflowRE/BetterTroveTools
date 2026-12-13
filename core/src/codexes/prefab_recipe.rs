@@ -12,7 +12,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::binfab::{extract_strings, zig_zag_decode};
-use super::binfab_reader::{decode_identity, harvest_strings, int_value};
+use super::binfab_reader::{decode_identity, int_value};
 use super::prefab_ally::{
     clean_localized_text, extract_designer_from_blueprint, load_blueprint_path_map, load_multipliers_map, read_files, read_varint,
     resolve_blueprint_catalog_path, Blob, BlueprintMap, GameFiles, LanguageMap, MultiplierMap, PrefabIndex,
@@ -28,7 +28,6 @@ const PATH_PREFIXES: [&str; 5] = ["item/", "placeable/", "block/", "collections/
 
 static NAME_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\$prefabs_[A-Za-z0-9_]+(?:_item)?_name)").unwrap());
 static DESC_KEY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\$prefabs_[A-Za-z0-9_]+(?:_item_)?(?:description|desc))").unwrap());
-static RECIPE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"recipe_[a-z0-9_]+").unwrap());
 static PROVIDER_PATH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)(interact|profession)").unwrap());
 
 pub fn looks_like_path(text: &str) -> bool {
@@ -462,20 +461,33 @@ impl CatalogueEntry {
     }
 }
 
-/// Known recipe ids among a prefab's `recipe_*` tokens, each trimmed to the longest id.
+/// Known recipe ids among the `recipe_*` tokens packed into a prefab.
+///
+/// References are not always harvested as standalone strings: crafting stations store
+/// their per-category lists as one blob (`<len> recipe_a<varint> recipe_b…`), which
+/// `harvest_strings` never reports individually. Scan the raw bytes and trim each
+/// candidate back to the longest known recipe id, which also strips framing bytes.
 fn recipe_tokens<'a>(content: &[u8], known_ids: &'a HashSet<String>) -> Vec<&'a str> {
+    const PREFIX: &[u8] = b"recipe_";
     let mut out = Vec::new();
-    for (_, _, text) in harvest_strings(content, 2, 512) {
-        let lowered = text.to_lowercase();
-        for m in RECIPE_TOKEN_RE.find_iter(&lowered) {
-            let mut tok = m.as_str();
-            while !tok.is_empty() && !known_ids.contains(tok) {
-                tok = &tok[..tok.len() - 1];
-            }
-            if let Some(id) = known_ids.get(tok) {
-                out.push(id.as_str());
-            }
+    let mut pos = 0;
+    while pos + PREFIX.len() <= content.len() {
+        if !content[pos..pos + PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
+            pos += 1;
+            continue;
         }
+        let mut end = pos + PREFIX.len();
+        while end < content.len() && (content[end].is_ascii_alphanumeric() || content[end] == b'_') {
+            end += 1;
+        }
+        let mut token = String::from_utf8_lossy(&content[pos..end]).to_ascii_lowercase();
+        while !token.is_empty() && !known_ids.contains(&token) {
+            token.pop();
+        }
+        if let Some(id) = known_ids.get(token.as_str()) {
+            out.push(id.as_str());
+        }
+        pos = end;
     }
     out
 }
@@ -869,5 +881,33 @@ mod tests {
         assert_eq!(recipe_mastery_from_prefab(&c), Some(4));
         let q = decode_quantified_recipe_paths(b"\x08\x08item/abc\x10\x06xx");
         assert_eq!((q[0].path.as_str(), q[0].amount, q[0].end), ("item/abc", 3, 12));
+    }
+
+    #[test]
+    fn recipe_tokens_read_packed_lists() {
+        let known: HashSet<String> = ["recipe_alpha", "recipe_beta", "recipe_gamma", "recipe_delta"].into_iter().map(String::from).collect();
+        // Two ids packed back to back (as a station's category blob stores them), one
+        // glued to framing bytes, one longer-than-known candidate to trim, and one
+        // uppercase id to show the scan is case-insensitive.
+        let mut content = Vec::new();
+        content.extend(b"$recipe_alpha");
+        content.extend([0x14, 0x1e]);
+        content.extend(b"recipe_beta\x00");
+        content.extend(b"recipe_gamma_extra");
+        content.extend([0x00]);
+        content.extend(b"ReCiPe_delta");
+        content.extend([0x00]);
+        content.extend(b"recipe_unknown");
+        assert_eq!(recipe_tokens(&content, &known), vec!["recipe_alpha", "recipe_beta", "recipe_gamma", "recipe_delta"]);
+    }
+
+    #[test]
+    fn packed_lists_feed_the_provider_map() {
+        let known: HashSet<String> = ["recipe_alpha"].into_iter().map(String::from).collect();
+        let mut station = Vec::new();
+        station.extend([0x1e]);
+        station.extend(b"recipe_alpha");
+        station.extend([0x14, 0x00]);
+        assert_eq!(extract_provider_refs(&station, &known), vec!["recipe_alpha"]);
     }
 }
